@@ -1010,6 +1010,7 @@ async function copyInvite() {
 function setChatOpen(open) {
   S.chatOpen = open;
   $('#chat-panel').classList.toggle('open', open);
+  $('#room-screen').classList.toggle('chat-open', open);
   if (open) {
     S.unread = 0;
     updateChatBadge();

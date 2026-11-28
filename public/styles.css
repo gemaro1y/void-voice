@@ -679,8 +679,7 @@ input, select {
 .tile-pin svg { width: 15px; height: 15px; }
 .tile-pin.on { opacity: 1; color: #9aa4ff; background: rgba(109, 124, 255, 0.22); }
 
-/* панель управления */
-.controls {
+/* панель управления */.controls {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -764,6 +763,10 @@ input, select {
   z-index: 30;
 }
 .chat-panel.open { transform: none; opacity: 1; }
+
+@media (min-width: 1100px) {
+  .room-screen.chat-open .stage { padding-right: 372px; }
+}
 
 .chat-head {
   display: flex;
