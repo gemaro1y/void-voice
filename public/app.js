@@ -66,6 +66,8 @@ const DEFAULT_SETTINGS = {
   noiseSuppression: true,
   ptt: false,
   pttKey: 'KeyV',
+  sfx: true,
+  theme: 'loft',
 };
 
 function loadSettings() {
@@ -119,9 +121,14 @@ const S = {
   unread: 0,
   pttListening: false,
   rejoining: false,
+
+  spotlight: null, // { id: 'local' | peerId, manual: boolean }
+  typing: new Map(), // peerId -> { name, until }
+  seenMsgs: new Set(),
+  lastGroup: null,
 };
 
-const RTC_CONFIG = {
+let RTC_CONFIG = {
   iceServers: [
     { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
     { urls: 'stun:stun.cloudflare.com:3478' },
@@ -134,6 +141,20 @@ const RTC_CONFIG = {
   iceCandidatePoolSize: 4,
   bundlePolicy: 'max-bundle',
 };
+
+/* TURN/STUN приходят с сервера: задаётся через env TURN_URLS / TURN_USERNAME / TURN_CREDENTIAL */
+const rtcConfigReady = (async () => {
+  try {
+    const res = await fetch('/api/rtc');
+    if (!res.ok) return;
+    const cfg = await res.json();
+    if (cfg && Array.isArray(cfg.iceServers) && cfg.iceServers.length) {
+      RTC_CONFIG.iceServers = cfg.iceServers;
+    }
+  } catch {
+    /* нет ответа — останутся дефолтные ICE */
+  }
+})();
 
 const audioSink = document.createElement('div');
 audioSink.style.display = 'none';
@@ -189,6 +210,7 @@ async function startJoin() {
 
   S.name = name;
   S.room = room;
+  await rtcConfigReady;
 
   try {
     try {
@@ -244,6 +266,36 @@ async function joinRoom() {
 
   destroyAllPeers();
   for (const p of res.peers || []) addPeer(p.id, p.name, p.state);
+
+  // история чата за текущую сессию комнаты (дедуп по clientId+ts)
+  for (const m of res.history || []) {
+    const key = `${m.cid || m.id}:${m.ts}`;
+    if (S.seenMsgs.has(key)) continue;
+    S.seenMsgs.add(key);
+    addMessage({
+      name: m.name,
+      text: m.text,
+      ts: m.ts,
+      mine: m.id === S.selfId || m.cid === CLIENT_ID,
+      system: false,
+      silent: true,
+    });
+  }
+  scrollChat(true);
+
+  // кинозал: подключаемся к тому, что уже смотрят
+  if (res.media && res.media.url) {
+    if (openMediaPlayer(res.media.url)) {
+      M.byId = null;
+      if (res.media.playing) {
+        const elapsed = Math.min(30, Math.max(0, (Date.now() - res.media.updatedAt) / 1000));
+        startPlayback(res.media.position + elapsed, Date.now());
+      } else if (res.media.position > 0) {
+        seekMedia(res.media.position, true);
+      }
+    }
+  }
+
   updateCounts();
   return null;
 }
@@ -284,8 +336,14 @@ function enterRoomUI() {
 function leaveRoom(reload = true) {
   S.phase = 'lobby';
   socket.emit('leave');
+  stopTyping();
   stopAllMedia();
+  closeMediaPlayer(false);
   destroyAllPeers();
+  setSpotlight(null);
+  S.typing.clear();
+  renderTyping();
+  S.lastGroup = null;
   if (reload) {
     location.assign(`/?room=${encodeURIComponent(S.room || '')}`);
   } else {
@@ -342,6 +400,13 @@ async function ensureMic(deviceId) {
   const stream = await navigator.mediaDevices.getUserMedia({ audio });
   const track = stream.getAudioTracks()[0];
   if (!track) throw new Error('no audio track');
+
+  // если устройство выдёрнули в момент разговора — пробуем вернуть звук сами
+  track.addEventListener('ended', () => {
+    if (S.phase !== 'room' || S.micTrack !== track) return;
+    toast('Микрофон отключился — пробуем вернуть', 'err');
+    ensureMic(S.settings.inputDeviceId).catch(() => {});
+  });
 
   for (const peer of S.peers.values()) {
     if (peer.audioTx) peer.audioTx.sender.replaceTrack(track).catch(() => {});
@@ -528,6 +593,8 @@ async function switchVideo(track, source, stream) {
   const localVideo = S.localTile?.querySelector('video');
   if (localVideo) localVideo.play().catch(() => {});
 
+  if (source === 'screen' && (!S.spotlight || !S.spotlight.manual)) setSpotlight('local', false);
+
   updateLocalTile();
   updateControls();
   broadcastState();
@@ -549,9 +616,67 @@ function stopVideo() {
   if (cam) cam.getTracks().forEach((t) => t.stop());
   if (screen) screen.getTracks().forEach((t) => t.stop());
 
+  if (S.spotlight && S.spotlight.id === 'local' && !S.spotlight.manual) setSpotlight(null);
+
   updateLocalTile();
   updateControls();
   broadcastState();
+}
+
+/* ═══════════════════════════════ звуки интерфейса ═══════════════════════════════ */
+const SFX = {
+  tone(freq, dur, { type = 'sine', gain = 0.05, delay = 0 } = {}) {
+    if (S.settings.sfx === false) return;
+    const ctx = this.ctx();
+    if (!ctx) return;
+    const t0 = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t0);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(gain, t0 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g).connect(ctx.destination);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.05);
+  },
+  ctx() {
+    try {
+      if (!S.audioCtx) {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return null;
+        S.audioCtx = new Ctx();
+      }
+      if (S.audioCtx.state === 'suspended') S.audioCtx.resume().catch(() => {});
+      return S.audioCtx;
+    } catch {
+      return null;
+    }
+  },
+  join() {
+    this.tone(587.33, 0.14);
+    this.tone(880, 0.18, { delay: 0.09 });
+  },
+  leave() {
+    this.tone(493.88, 0.14);
+    this.tone(329.63, 0.2, { delay: 0.09 });
+  },
+  msg() {
+    this.tone(880, 0.09, { gain: 0.035 });
+  },
+  react() {
+    this.tone(1046.5, 0.08, { type: 'triangle', gain: 0.04 });
+  },
+};
+
+/* ═══════════════════════════════ тема ═══════════════════════════════ */
+function applyTheme(name) {
+  const t = ['night', 'aurora'].includes(name) ? name : 'loft';
+  S.settings.theme = t;
+  if (t === 'loft') document.body.removeAttribute('data-theme');
+  else document.body.dataset.theme = t;
+  $$('.theme-chip').forEach((chip) => chip.classList.toggle('active', chip.dataset.theme === t));
 }
 
 /* ═══════════════════════════════ WebRTC ═══════════════════════════════ */
@@ -599,6 +724,10 @@ function addPeer(id, name, state) {
     makingOffer: false,
     ignoreOffer: false,
     settingAnswer: false,
+    connState: 'new',
+    iceTimer: null,
+    rebuildTimer: null,
+    rebuilding: false,
   };
 
   S.peers.set(id, peer);
@@ -613,6 +742,9 @@ function addPeer(id, name, state) {
 function createPeerConnection(peer) {
   const pc = new RTCPeerConnection(RTC_CONFIG);
   peer.pc = pc;
+  peer.makingOffer = false;
+  peer.ignoreOffer = false;
+  peer.settingAnswer = false;
 
   peer.audioTx = pc.addTransceiver('audio', { direction: 'sendrecv' });
   peer.videoTx = pc.addTransceiver('video', { direction: 'sendrecv' });
@@ -646,15 +778,85 @@ function createPeerConnection(peer) {
     track.onmute = () => attachPeerMedia(peer);
   };
 
-  pc.oniceconnectionstatechange = () => {
-    if (pc.iceConnectionState === 'failed') {
-      try {
-        pc.restartIce();
-      } catch {
-        /* ignore */
-      }
+  /* ── watchdog связи: чиним «никого не слышно» ──
+     Состояние обновляет индикатор на плитке, а failed/disconnected
+     сначала лечатся restartIce, потом полной пересборкой PC. */
+  pc.onconnectionstatechange = () => {
+    updatePeerConn(peer, pc.connectionState);
+    if (pc.connectionState === 'failed') schedulePeerRebuild(peer);
+    else if (pc.connectionState === 'connected') {
+      clearPeerRecovery(peer);
+      attachPeerMedia(peer);
+      peer.audioEl?.play().catch(() => {});
     }
   };
+
+  pc.oniceconnectionstatechange = () => {
+    const st = pc.iceConnectionState;
+    if (st === 'disconnected') scheduleIceRevive(peer);
+    else if (st === 'failed') schedulePeerRebuild(peer);
+    else if (st === 'connected' || st === 'completed') clearPeerRecovery(peer);
+  };
+}
+
+function updatePeerConn(peer, state) {
+  peer.connState = state;
+  if (peer.tile) peer.tile.classList.toggle('conn-bad', state !== 'connected');
+  updateVoiceStatus();
+}
+
+function scheduleIceRevive(peer) {
+  if (peer.rebuilding || peer.iceTimer) return;
+  peer.iceTimer = setTimeout(() => {
+    peer.iceTimer = null;
+    if (!peer.pc || peer.rebuilding) return;
+    if (peer.pc.iceConnectionState !== 'disconnected') return;
+    console.warn('ice disconnected, restarting for', peer.id);
+    try {
+      peer.pc.restartIce();
+    } catch {
+      /* ignore */
+    }
+    // если через 7 секунд связи всё ещё нет — пересобираем соединение целиком
+    peer.iceTimer = setTimeout(() => {
+      peer.iceTimer = null;
+      if (!peer.pc || peer.rebuilding) return;
+      if (['disconnected', 'failed'].includes(peer.pc.iceConnectionState)) rebuildPeer(peer);
+    }, 7000);
+  }, 2500);
+}
+
+function schedulePeerRebuild(peer) {
+  if (peer.rebuilding) return;
+  clearTimeout(peer.rebuildTimer);
+  peer.rebuildTimer = setTimeout(() => rebuildPeer(peer), 1800);
+}
+
+function clearPeerRecovery(peer) {
+  clearTimeout(peer.iceTimer);
+  clearTimeout(peer.rebuildTimer);
+  peer.iceTimer = null;
+  peer.rebuildTimer = null;
+}
+
+function rebuildPeer(peer) {
+  if (!S.peers.has(peer.id) || peer.rebuilding) return;
+  peer.rebuilding = true;
+  clearPeerRecovery(peer);
+  console.warn('rebuilding peer connection', peer.id);
+  try {
+    peer.pc?.close();
+  } catch {
+    /* ignore */
+  }
+  peer.pc = null;
+  setTimeout(() => {
+    peer.rebuilding = false;
+    if (!S.peers.has(peer.id)) return;
+    createPeerConnection(peer);
+    flushSignals(peer.id);
+    updatePeerConn(peer, 'connecting');
+  }, 400);
 }
 
 function attachPeerMedia(peer) {
@@ -711,6 +913,10 @@ async function handleSignal({ from, description, candidate }) {
 function removePeer(id) {
   const peer = S.peers.get(id);
   if (!peer) return;
+  if (S.spotlight && S.spotlight.id === id) setSpotlight(null);
+  S.typing.delete(id);
+  renderTyping();
+  clearPeerRecovery(peer);
   try {
     peer.pc?.close();
   } catch {
@@ -733,7 +939,461 @@ function destroyAllPeers() {
   pendingSignals.clear();
 }
 
+/* ═══════════════════════════════ кинозал ═══════════════════════════════ */
+const M = {
+  active: false,
+  type: null, // 'yt' | 'file'
+  el: null, // <video> для прямых ссылок
+  iframe: null,
+  playing: false,
+  position: 0,
+  duration: 0,
+  estBase: 0,
+  estAt: 0,
+  ytState: null,
+  byId: null, // кто сейчас «ведёт» просмотр
+  dragging: false,
+  tapTimer: null,
+  uiTimer: null,
+};
+
+const YT_STATE_PLAYING = 1;
+
+const fmtTime = (sec) => {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+};
+
+function parseMedia(raw) {
+  const t = String(raw || '').trim();
+  if (!/^https?:\/\//i.test(t)) return null;
+  let u;
+  try {
+    u = new URL(t);
+  } catch {
+    return null;
+  }
+  const host = u.hostname.replace(/^(www|m)\./, '');
+  if (host === 'youtu.be') {
+    const id = u.pathname.slice(1);
+    if (/^[\w-]{6,}$/.test(id)) return { type: 'yt', id };
+  }
+  if (host.endsWith('youtube.com')) {
+    if (u.pathname === '/watch') {
+      const id = u.searchParams.get('v');
+      if (id && /^[\w-]{6,}$/.test(id)) return { type: 'yt', id };
+    }
+    const m = u.pathname.match(/^\/(?:shorts|embed|live|v)\/([\w-]{6,})/);
+    if (m) return { type: 'yt', id: m[1] };
+  }
+  if (/\.(mp4|webm|ogg|ogv)(\?|#|$)/i.test(u.pathname + u.search)) return { type: 'file', url: u.href };
+  return null;
+}
+
+function stageWindow() {
+  return document.querySelector('.stage-window');
+}
+
+function openMediaCard() {
+  $('#media-card').classList.remove('hidden');
+  $('#media-empty').classList.remove('hidden');
+  $('#media-player').classList.add('hidden');
+  $('#media-error').textContent = '';
+  stageWindow()?.classList.add('watching');
+  setTimeout(() => $('#media-url')?.focus(), 120);
+}
+
+function hideMediaCard() {
+  $('#media-card').classList.add('hidden');
+  stageWindow()?.classList.remove('watching');
+}
+
+function showTap() {
+  $('#media-tap')?.classList.remove('hidden');
+}
+
+function hideTap() {
+  clearTimeout(M.tapTimer);
+  M.tapTimer = null;
+  $('#media-tap')?.classList.add('hidden');
+}
+
+function checkTap() {
+  clearTimeout(M.tapTimer);
+  M.tapTimer = setTimeout(() => {
+    if (!M.active || !M.playing) return;
+    const stuck = M.type === 'yt' ? M.ytState !== YT_STATE_PLAYING : M.el && M.el.paused;
+    if (stuck) showTap();
+  }, 900);
+}
+
+function ytHandshake() {
+  try {
+    M.iframe?.contentWindow?.postMessage(
+      JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }),
+      '*'
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+function ytCmd(func, args = []) {
+  try {
+    M.iframe?.contentWindow?.postMessage(JSON.stringify({ event: 'command', func, args }), '*');
+  } catch {
+    /* ignore */
+  }
+}
+
+function openMediaPlayer(url, { position = 0, autoplay = false } = {}) {
+  const parsed = parseMedia(url);
+  if (!parsed) return false;
+
+  closeMediaPlayer(false);
+  M.active = true;
+  M.type = parsed.type;
+  M.playing = false;
+  M.position = 0;
+  M.duration = 0;
+  M.estBase = 0;
+  M.estAt = Date.now();
+  M.ytState = null;
+  M.dragging = false;
+
+  $('#media-card').classList.remove('hidden');
+  $('#media-empty').classList.add('hidden');
+  $('#media-player').classList.remove('hidden');
+  $('#media-error').textContent = '';
+  stageWindow()?.classList.add('watching');
+
+  const stage = $('#media-stage');
+  stage.innerHTML = '';
+
+  if (parsed.type === 'yt') {
+    const iframe = document.createElement('iframe');
+    iframe.className = 'media-frame';
+    iframe.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
+    iframe.referrerPolicy = 'strict-origin-when-cross-origin';
+    iframe.src =
+      `https://www.youtube.com/embed/${encodeURIComponent(parsed.id)}` +
+      `?enablejsapi=1&rel=0&modestbranding=1&playsinline=1&autoplay=1` +
+      `&origin=${encodeURIComponent(location.origin)}`;
+    iframe.addEventListener('load', ytHandshake);
+    stage.appendChild(iframe);
+    M.iframe = iframe;
+    setTimeout(() => {
+      if (M.iframe === iframe) ytHandshake();
+    }, 1500);
+  } else {
+    const video = document.createElement('video');
+    video.className = 'media-video';
+    video.src = parsed.url;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.addEventListener('loadedmetadata', () => {
+      M.duration = video.duration || 0;
+      updateMediaUI();
+    });
+    video.addEventListener('timeupdate', () => {
+      if (M.el === video) M.position = video.currentTime;
+      updateMediaUI();
+    });
+    video.addEventListener('play', () => {
+      if (M.el === video) {
+        M.playing = true;
+        hideTap();
+        updateMediaUI();
+      }
+    });
+    video.addEventListener('pause', () => {
+      if (M.el === video) {
+        M.playing = false;
+        updateMediaUI();
+      }
+    });
+    stage.appendChild(video);
+    M.el = video;
+  }
+
+  startMediaUI();
+  if (autoplay) startPlayback(position, Date.now());
+  else if (position > 0) seekMedia(position, true);
+  updateMediaUI();
+  return true;
+}
+
+function closeMediaPlayer(broadcast = true) {
+  stopMediaUITimer();
+  hideTap();
+  if (M.type === 'file' && M.el) {
+    try {
+      M.el.pause();
+      M.el.removeAttribute('src');
+      M.el.load();
+    } catch {
+      /* ignore */
+    }
+  }
+  if (M.iframe) M.iframe.src = 'about:blank';
+  M.active = false;
+  M.type = null;
+  M.el = null;
+  M.iframe = null;
+  M.playing = false;
+  M.byId = null;
+  M.duration = 0;
+  M.position = 0;
+  const stage = $('#media-stage');
+  if (stage) stage.innerHTML = '';
+  hideMediaCard();
+  if (broadcast && S.phase === 'room') socket.emit('media', { action: 'close' });
+}
+
+function mediaPosition() {
+  if (!M.active) return 0;
+  if (M.type === 'file' && M.el) return M.el.currentTime;
+  if (M.type === 'yt') return M.estBase + (M.playing ? (Date.now() - M.estAt) / 1000 : 0);
+  return 0;
+}
+
+function seekMedia(time, silent = false) {
+  const t = Math.max(0, time);
+  if (M.type === 'file' && M.el) {
+    try {
+      M.el.currentTime = t;
+    } catch {
+      /* метаданные ещё не готовы */
+    }
+  } else if (M.type === 'yt') {
+    ytCmd('seekTo', [t, true]);
+  }
+  M.estBase = t;
+  M.estAt = Date.now();
+  M.position = t;
+  if (!silent) updateMediaUI();
+}
+
+function startPlayback(time, ts) {
+  if (!M.active) return;
+  const latency = ts ? Math.min(3, Math.max(0, (Date.now() - ts) / 1000)) : 0;
+  seekMedia(time + latency, true);
+  M.playing = true;
+  if (M.type === 'file' && M.el) {
+    M.el.play().catch(() => showTap());
+  } else if (M.type === 'yt') {
+    ytCmd('playVideo');
+    checkTap();
+  }
+  updateMediaUI();
+}
+
+function stopPlayback(time) {
+  if (!M.active) return;
+  seekMedia(time != null ? time : mediaPosition(), true);
+  M.playing = false;
+  if (M.type === 'file' && M.el) M.el.pause();
+  else if (M.type === 'yt') ytCmd('pauseVideo');
+  hideTap();
+  updateMediaUI();
+}
+
+function applyMedia(data) {
+  switch (data.action) {
+    case 'load':
+      if (openMediaPlayer(data.url, { position: 0, autoplay: data.playing !== false })) {
+        M.byId = data.from;
+      }
+      break;
+    case 'close':
+      closeMediaPlayer(false);
+      break;
+    case 'play':
+      M.byId = data.from;
+      startPlayback(data.time, data.ts);
+      break;
+    case 'pause':
+      M.byId = data.from;
+      stopPlayback(data.time);
+      break;
+    case 'seek':
+      M.byId = data.from;
+      seekMedia(data.time);
+      break;
+    case 'sync':
+      if (M.active && data.from !== S.selfId && M.playing) {
+        const target = data.time + (Date.now() - data.ts) / 1000;
+        if (Math.abs(mediaPosition() - target) > 1.5) seekMedia(target, true);
+      }
+      break;
+  }
+  updateMediaUI();
+}
+
+function toggleMediaPlayback() {
+  if (!M.active) return;
+  M.byId = S.selfId;
+  if (M.playing) {
+    socket.emit('media', { action: 'pause', time: mediaPosition() });
+    stopPlayback(mediaPosition());
+  } else {
+    const t = mediaPosition();
+    socket.emit('media', { action: 'play', time: t });
+    startPlayback(t, Date.now());
+  }
+}
+
+function tryLoadMedia() {
+  const input = $('#media-url');
+  const err = $('#media-error');
+  const url = (input.value || '').trim();
+  err.textContent = '';
+  if (!url) return;
+  if (!parseMedia(url)) {
+    err.textContent = 'Пока понимаю только YouTube и прямые ссылки на mp4/webm.';
+    return;
+  }
+  input.value = '';
+  if (!openMediaPlayer(url)) return;
+  M.byId = S.selfId;
+  socket.emit('media', { action: 'load', url });
+  if (M.type === 'file') startPlayback(0, Date.now());
+  updateMediaUI();
+}
+
+function startMediaUI() {
+  stopMediaUITimer();
+  M.uiTimer = setInterval(updateMediaUI, 500);
+}
+
+function stopMediaUITimer() {
+  if (M.uiTimer) {
+    clearInterval(M.uiTimer);
+    M.uiTimer = null;
+  }
+}
+
+function updateMediaUI() {
+  if (!M.active) return;
+  const playBtn = $('#media-play');
+  if (playBtn) setIcon(playBtn, M.playing ? '#i-pause' : '#i-play');
+  const cur = $('#media-cur');
+  const dur = $('#media-dur');
+  const seek = $('#media-seek');
+  if (cur) cur.textContent = fmtTime(mediaPosition());
+  if (dur) dur.textContent = fmtTime(M.duration);
+  if (seek && !M.dragging && M.duration > 0) {
+    seek.value = String(Math.min(1000, Math.round((mediaPosition() / M.duration) * 1000)));
+  }
+}
+
+/* сообщения от YouTube-iframe (время, состояние) */
+window.addEventListener('message', (e) => {
+  if (!M.active || M.type !== 'yt' || !M.iframe) return;
+  if (e.source !== M.iframe.contentWindow) return;
+  if (e.origin !== 'https://www.youtube.com' && e.origin !== 'https://www.youtube-nocookie.com') return;
+  let d;
+  try {
+    d = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+  } catch {
+    return;
+  }
+  if (!d || d.event !== 'infoDelivery' || !d.info) return;
+  const info = d.info;
+  if (typeof info.currentTime === 'number') {
+    M.estBase = info.currentTime;
+    M.estAt = Date.now();
+    M.position = info.currentTime;
+  }
+  const len = Number(info.videoData && info.videoData.lengthSeconds);
+  if (len > 0) M.duration = len;
+  if (typeof info.playerState === 'number') {
+    M.ytState = info.playerState;
+    M.playing = info.playerState === YT_STATE_PLAYING;
+    if (M.playing) hideTap();
+    updateMediaUI();
+  }
+});
+
 /* ═══════════════════════════════ плитки и участники ═══════════════════════════════ */
+function tileById(id) {
+  if (id === 'local') return S.localTile;
+  return S.peers.get(id)?.tile || null;
+}
+
+function setSpotlight(id, manual = true) {
+  const grid = $('#grid');
+  const clearPrev = () => {
+    if (!S.spotlight) return;
+    const prev = tileById(S.spotlight.id);
+    if (prev) {
+      prev.classList.remove('spotlighted');
+      const btn = prev.querySelector('.tile-btn');
+      if (btn) setIcon(btn, '#i-expand');
+    }
+  };
+
+  clearPrev();
+  if (!id || (!tileById(id) && id !== 'local')) {
+    S.spotlight = null;
+    if (grid) grid.classList.remove('has-spotlight');
+    return;
+  }
+  const el = tileById(id);
+  if (!el) {
+    S.spotlight = null;
+    if (grid) grid.classList.remove('has-spotlight');
+    return;
+  }
+  S.spotlight = { id, manual };
+  el.classList.add('spotlighted');
+  const btn = el.querySelector('.tile-btn');
+  if (btn) setIcon(btn, '#i-shrink');
+  if (grid) grid.classList.add('has-spotlight');
+}
+
+function toggleSpotlight(id) {
+  const pinned = S.spotlight && S.spotlight.id === id;
+  setSpotlight(pinned ? null : id, true);
+}
+
+function buildTileActions(tileId, withVolume, peer) {
+  const actions = document.createElement('div');
+  actions.className = 'tile-actions';
+
+  const expandBtn = document.createElement('button');
+  expandBtn.className = 'tile-btn';
+  expandBtn.type = 'button';
+  expandBtn.title = 'Увеличить';
+  expandBtn.innerHTML = '<svg><use href="#i-expand"/></svg>';
+  expandBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleSpotlight(tileId);
+  });
+  actions.append(expandBtn);
+
+  if (withVolume && peer) {
+    const vol = document.createElement('input');
+    vol.type = 'range';
+    vol.min = '0';
+    vol.max = '100';
+    vol.value = String(Math.round(peer.volume * 100));
+    vol.className = 'tile-vol';
+    vol.title = 'Громкость';
+    vol.addEventListener('input', () => {
+      peer.volume = Number(vol.value) / 100;
+      if (peer.audioEl) peer.audioEl.volume = peer.volume;
+      const mv = peer.memberEl && peer.memberEl.querySelector('.member-vol');
+      if (mv) mv.value = vol.value;
+    });
+    actions.append(vol);
+  }
+  return actions;
+}
+
 function createTile(peer) {
   const el = document.createElement('div');
   el.className = 'tile';
@@ -756,6 +1416,10 @@ function createTile(peer) {
   tag.className = 'tile-tag';
   tag.innerHTML = '<svg><use href="#i-monitor"/></svg> Экран';
 
+  const conn = document.createElement('div');
+  conn.className = 'tile-conn';
+  conn.textContent = 'связь…';
+
   const footer = document.createElement('div');
   footer.className = 'tile-footer';
   const nameEl = document.createElement('span');
@@ -770,20 +1434,25 @@ function createTile(peer) {
   nameEl.append(mic, nameText);
   footer.append(nameEl);
 
-  el.append(video, avatar, tag, footer);
+  const actions = buildTileActions(peer.id, true, peer);
+
+  el.append(video, avatar, tag, conn, footer, actions);
   $('#grid').appendChild(el);
 
   peer.tile = el;
+  el.addEventListener('dblclick', () => toggleSpotlight(peer.id));
   peer.audioEl = document.createElement('audio');
   peer.audioEl.autoplay = true;
   peer.audioEl.srcObject = peer.stream;
   peer.audioEl.volume = peer.volume;
   peer.audioEl.muted = S.deafened || peer.localMuted;
   audioSink.appendChild(peer.audioEl);
+  needsUnlock = true; // до первого клика браузер может молчать — разблокируем по клику
   peer.audioEl.play().catch(() => {});
   video.play().catch(() => {});
 
   updateTile(peer);
+  updatePeerConn(peer, 'new');
 }
 
 function updateTile(peer) {
@@ -834,10 +1503,13 @@ function createLocalTile() {
   nameEl.append(mic, nameText);
   footer.append(nameEl);
 
-  el.append(video, avatar, tag, footer);
+  const actions = buildTileActions('local', false, null);
+
+  el.append(video, avatar, tag, footer, actions);
   $('#grid').prepend(el);
 
   S.localTile = el;
+  el.addEventListener('dblclick', () => toggleSpotlight('local'));
   video.play().catch(() => {});
   updateLocalTile();
 }
@@ -958,6 +1630,26 @@ function updateCounts() {
   if (mc) mc.textContent = String(total);
   if (sp) sp.textContent = String(total);
   updateNowSpeaking();
+  updateVoiceStatus();
+}
+
+/* честный статус связи: сокет может быть жив, а WebRTC у кого-то — нет */
+function updateVoiceStatus() {
+  const chip = $('.conn-chip');
+  if (!chip || S.phase !== 'room') return;
+  const dot = $('#conn-dot');
+  const text = $('#conn-text');
+  if (!dot || !text) return;
+
+  const bad = [...S.peers.values()].filter((p) => p.connState !== 'connected').length;
+  if (S.rejoinNeeded || bad > 0) {
+    dot.classList.remove('off');
+    dot.classList.add('warn');
+    text.textContent = bad > 0 ? `Настраиваем связь (${bad})…` : 'Переподключение…';
+  } else {
+    dot.classList.remove('off', 'warn');
+    text.textContent = 'Подключено';
+  }
 }
 
 function updateNowSpeaking() {
@@ -1035,6 +1727,107 @@ function bindControls() {
   $('#tab-people').addEventListener('click', () => setTab('people'));
   $('#people-btn').addEventListener('click', () => setChatOpen(true, { tab: 'people', focus: false }));
   $('#chat-form').addEventListener('submit', sendChat);
+  $('#chat-input').addEventListener('input', onChatInput);
+
+  const searchInput = $('#people-search');
+  if (searchInput) {
+    searchInput.addEventListener('input', () => {
+      const q = searchInput.value.trim().toLowerCase();
+      $$('#member-list .member').forEach((el) => {
+        const nm = el.querySelector('.member-name')?.textContent || '';
+        el.style.display = !q || nm.toLowerCase().includes(q) ? '' : 'none';
+      });
+    });
+  }
+
+  /* кинозал */
+  $('#btn-watch').addEventListener('click', () => {
+    if (M.active) {
+      closeMediaPlayer(true);
+      return;
+    }
+    const card = $('#media-card');
+    if (card.classList.contains('hidden')) openMediaCard();
+    else hideMediaCard();
+  });
+  $('#media-load').addEventListener('click', tryLoadMedia);
+  $('#media-url').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      tryLoadMedia();
+    }
+  });
+  $('#media-play').addEventListener('click', toggleMediaPlayback);
+  $('#media-close').addEventListener('click', () => closeMediaPlayer(true));
+  $('#media-tap').addEventListener('click', () => {
+    hideTap();
+    if (!M.active) return;
+    if (M.type === 'file' && M.el) M.el.play().catch(() => showTap());
+    else if (M.type === 'yt') {
+      ytCmd('playVideo');
+      M.playing = true;
+      updateMediaUI();
+    }
+  });
+  const seekEl = $('#media-seek');
+  seekEl.addEventListener('input', () => {
+    M.dragging = true;
+    const t = (Number(seekEl.value) / 1000) * (M.duration || 0);
+    $('#media-cur').textContent = fmtTime(t);
+  });
+  seekEl.addEventListener('change', () => {
+    M.dragging = false;
+    if (!M.active || !M.duration) return;
+    const t = (Number(seekEl.value) / 1000) * M.duration;
+    socket.emit('media', { action: 'seek', time: t });
+    seekMedia(t);
+    M.byId = S.selfId;
+  });
+
+  bindReactions();
+}
+
+/* ─────────────── реакции ─────────────── */
+function bindReactions() {
+  const wrap = document.querySelector('.react-wrap');
+  const btn = $('#btn-react');
+  const pop = $('#react-pop');
+  if (!btn || !pop) return;
+
+  const close = () => pop.classList.add('hidden');
+
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    pop.classList.toggle('hidden');
+  });
+  pop.addEventListener('click', (e) => e.stopPropagation());
+
+  $$('.react-emoji', pop).forEach((b) => {
+    b.addEventListener('click', () => {
+      if (S.phase === 'room') socket.emit('reaction', b.dataset.emoji);
+      close();
+    });
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!pop.classList.contains('hidden') && !wrap.contains(e.target)) close();
+  });
+}
+
+function floatEmoji(emoji, name) {
+  const layer = $('#fx-layer');
+  if (!layer) return;
+  const el = document.createElement('span');
+  el.className = 'fx-emoji';
+  el.textContent = emoji;
+  el.style.setProperty('--x', `${(12 + Math.random() * 74).toFixed(1)}%`);
+  el.style.setProperty('--dx', `${Math.round(-50 + Math.random() * 100)}px`);
+  el.style.setProperty('--r', `${Math.round(-14 + Math.random() * 28)}deg`);
+  el.style.setProperty('--s', `${Math.round(26 + Math.random() * 18)}px`);
+  el.style.setProperty('--t', `${(2.3 + Math.random() * 1.1).toFixed(2)}s`);
+  if (name) el.title = name;
+  layer.appendChild(el);
+  setTimeout(() => el.remove(), 3800);
 }
 
 async function copyInvite() {
@@ -1100,7 +1893,32 @@ function scrollChat(force) {
   if (force || nearBottom) box.scrollTop = box.scrollHeight;
 }
 
-function addMessage({ name, text, ts, mine, system }) {
+const URL_RE = /https?:\/\/[^\s<>"')\]}]+/gi;
+
+function linkifyInto(el, text) {
+  let last = 0;
+  let found = false;
+  for (const m of text.matchAll(URL_RE)) {
+    found = true;
+    const idx = m.index;
+    if (idx > last) el.appendChild(document.createTextNode(text.slice(last, idx)));
+    const a = document.createElement('a');
+    a.href = m[0];
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.className = 'msg-link';
+    a.textContent = m[0];
+    el.appendChild(a);
+    last = idx + m[0].length;
+  }
+  if (!found) {
+    el.textContent = text;
+    return;
+  }
+  if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function addMessage({ name, text, ts, mine, system, silent }) {
   const box = $('#chat-messages');
   if (!box) return;
 
@@ -1108,36 +1926,59 @@ function addMessage({ name, text, ts, mine, system }) {
   if (empty) empty.remove();
 
   if (system) {
+    S.lastGroup = null;
     const el = document.createElement('div');
     el.className = 'msg-system';
     el.textContent = text;
     box.appendChild(el);
   } else {
+    const displayName = mine ? S.name || 'Я' : String(name || '?');
+    const authorKey = mine ? '__me__' : displayName;
+    const time = ts || Date.now();
+    const canGroup = Boolean(
+      S.lastGroup && S.lastGroup.key === authorKey && time - S.lastGroup.ts < 5 * 60 * 1000
+    );
+
     const el = document.createElement('div');
-    el.className = 'msg' + (mine ? ' mine' : '');
+    el.className = 'msg' + (mine ? ' mine' : '') + (canGroup ? ' continued' : '');
+
+    const avatar = document.createElement('div');
+    avatar.className = 'msg-avatar';
+    avatar.textContent = initials(displayName);
+    avatar.style.background = avatarGradient(displayName);
+
+    const body = document.createElement('div');
+    body.className = 'msg-body';
 
     const head = document.createElement('div');
     head.className = 'msg-head';
     const author = document.createElement('span');
     author.className = 'msg-author';
     author.textContent = mine ? 'Ты' : name;
-    author.style.color = mine ? '#9aa4ff' : avatarGradient(name).match(/#[0-9a-f]{6}/gi)?.[0] || '#cfd6ea';
-    const time = document.createElement('span');
-    time.className = 'msg-time';
-    time.textContent = clock(ts);
-    head.append(author, time);
+    if (!mine) {
+      const hexes = avatarGradient(name).match(/#[0-9a-f]{6}/gi);
+      if (hexes) author.style.color = hexes[hexes.length - 1];
+    }
+    const timeEl = document.createElement('span');
+    timeEl.className = 'msg-time';
+    timeEl.textContent = clock(time);
+    head.append(author, timeEl);
 
-    const body = document.createElement('div');
-    body.className = 'msg-text';
-    body.textContent = text;
+    const bodyText = document.createElement('div');
+    bodyText.className = 'msg-text';
+    bodyText.title = clock(time);
+    linkifyInto(bodyText, String(text));
 
-    el.append(head, body);
+    body.append(head, bodyText);
+    el.append(avatar, body);
     box.appendChild(el);
+
+    S.lastGroup = { key: authorKey, ts: time };
   }
 
   scrollChat(false);
 
-  if (!system && !mine && !S.chatOpen) {
+  if (!silent && !system && !mine && !S.chatOpen) {
     S.unread++;
     updateChatBadge();
   }
@@ -1153,8 +1994,74 @@ function sendChat(e) {
   const text = input.value.trim();
   if (!text) return;
   if (S.phase !== 'room') return;
-  socket.emit('chat', text);
+  socket.emit('chat', text, (res) => {
+    if (res && res.error) toast(res.error, 'err');
+  });
   input.value = '';
+  stopTyping();
+}
+
+/* ─────────────── «печатает…» ─────────────── */
+let typingTimer = null;
+let typingActive = false;
+let typingCleanupTimer = null;
+
+function onChatInput() {
+  const hasText = Boolean($('#chat-input').value.trim());
+  if (!hasText) {
+    if (typingActive) stopTyping();
+    return;
+  }
+  if (!typingActive && S.phase === 'room') {
+    typingActive = true;
+    socket.emit('typing', true);
+  }
+  clearTimeout(typingTimer);
+  typingTimer = setTimeout(stopTyping, 2200);
+}
+
+function stopTyping() {
+  clearTimeout(typingTimer);
+  typingTimer = null;
+  if (typingActive) {
+    typingActive = false;
+    if (S.phase === 'room') socket.emit('typing', false);
+  }
+}
+
+function renderTyping() {
+  const line = $('#typing-line');
+  const namesEl = $('#typing-names');
+  if (!line || !namesEl) return;
+  const names = [...S.typing.values()].map((v) => v.name);
+  if (!names.length) {
+    line.classList.add('hidden');
+    return;
+  }
+  namesEl.textContent =
+    names.length === 1
+      ? `${names[0]} печатает…`
+      : names.length === 2
+        ? `${names[0]} и ${names[1]} печатают…`
+        : `${names.slice(0, 2).join(', ')} и ещё ${names.length - 2} печатают…`;
+  line.classList.remove('hidden');
+}
+
+function scheduleTypingCleanup() {
+  if (typingCleanupTimer) return;
+  typingCleanupTimer = setTimeout(() => {
+    typingCleanupTimer = null;
+    const now = Date.now();
+    let changed = false;
+    for (const [id, v] of S.typing) {
+      if (v.until <= now) {
+        S.typing.delete(id);
+        changed = true;
+      }
+    }
+    renderTyping();
+    if (S.typing.size) scheduleTypingCleanup();
+  }, 1400);
 }
 
 /* ═══════════════════════════════ настройки ═══════════════════════════════ */
@@ -1196,8 +2103,10 @@ async function refreshDevices() {
 function openSettings() {
   $('#set-ns').checked = !!S.settings.noiseSuppression;
   $('#set-ptt').checked = !!S.settings.ptt;
+  $('#set-sfx').checked = S.settings.sfx !== false;
   $('#set-ptt-key').textContent = keyLabel(S.settings.pttKey);
   $('#settings-modal').classList.remove('hidden');
+  applyTheme(S.settings.theme);
   refreshDevices();
 }
 
@@ -1282,6 +2191,19 @@ function bindSettings() {
     btn.textContent = 'нажми…';
     btn.classList.add('listening');
   });
+
+  $('#set-sfx').addEventListener('change', (e) => {
+    S.settings.sfx = e.target.checked;
+    saveSettings();
+    if (e.target.checked) SFX.msg();
+  });
+
+  $$('.theme-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      applyTheme(chip.dataset.theme);
+      saveSettings();
+    });
+  });
 }
 
 /* ═══════════════════════════════ клавиатура ═══════════════════════════════ */
@@ -1307,7 +2229,10 @@ function bindKeys() {
     }
 
     if (e.key === 'Escape') {
+      const pop = $('#react-pop');
+      if (pop && !pop.classList.contains('hidden')) pop.classList.add('hidden');
       if (!$('#settings-modal').classList.contains('hidden')) closeSettings();
+      else if (!M.active && !$('#media-card').classList.contains('hidden')) hideMediaCard();
       else if (S.chatOpen) setChatOpen(false);
       return;
     }
@@ -1361,7 +2286,8 @@ function setConn(ok) {
   const text = $('#conn-text');
   if (!dot || !text) return;
   dot.classList.toggle('off', !ok);
-  text.textContent = ok ? 'Подключено' : 'Переподключение…';
+  if (!ok) text.textContent = 'Переподключение…';
+  updateVoiceStatus();
 }
 
 function bindSocket() {
@@ -1380,18 +2306,26 @@ function bindSocket() {
 
   socket.on('peer-joined', ({ id, name, state }) => {
     addPeer(id, name, state);
+    SFX.join();
   });
 
   socket.on('peer-left', ({ id }) => {
     removePeer(id);
+    SFX.leave();
   });
 
   socket.on('peer-state', ({ id, state }) => {
     const peer = S.peers.get(id);
     if (!peer) return;
+    const wasScreen = peer.state.screen;
     peer.state = { ...peer.state, ...state };
     updateTile(peer);
     updateMember(peer);
+    // автоспотлайт: кто начал показывать экран — тот и в фокусе
+    if (!wasScreen && peer.state.screen && (!S.spotlight || !S.spotlight.manual)) setSpotlight(id, false);
+    if (wasScreen && !peer.state.screen && S.spotlight && S.spotlight.id === id && !S.spotlight.manual) {
+      setSpotlight(null);
+    }
   });
 
   socket.on('signal', (data) => {
@@ -1399,13 +2333,41 @@ function bindSocket() {
   });
 
   socket.on('chat', (msg) => {
+    const key = `${msg.cid || msg.id}:${msg.ts}`;
+    if (S.seenMsgs.has(key)) return;
+    S.seenMsgs.add(key);
+    if (S.seenMsgs.size > 800) S.seenMsgs.clear();
+    const mine = msg.id === socket.id || msg.cid === CLIENT_ID;
+    S.typing.delete(msg.id);
+    renderTyping();
     addMessage({
       name: msg.name,
       text: msg.text,
       ts: msg.ts,
-      mine: msg.id === socket.id,
+      mine,
       system: false,
     });
+    if (!mine) SFX.msg();
+  });
+
+  socket.on('typing', ({ id, name, on }) => {
+    if (id === socket.id) return;
+    if (on) S.typing.set(id, { name, until: Date.now() + 3200 });
+    else S.typing.delete(id);
+    renderTyping();
+    scheduleTypingCleanup();
+  });
+
+  socket.on('reaction', ({ emoji, name }) => {
+    floatEmoji(emoji, name);
+    SFX.react();
+  });
+
+  socket.on('media', (data) => {
+    if (!data || typeof data !== 'object') return;
+    if (data.action === 'sync' && data.from === S.selfId) return;
+    if (data.from === S.selfId && data.action !== 'sync') return; // своё уже применили локально
+    applyMedia(data);
   });
 
   socket.on('system', ({ text, ts }) => {
@@ -1439,11 +2401,19 @@ function unlockAudio() {
 
 /* ═══════════════════════════════ старт ═══════════════════════════════ */
 function init() {
+  applyTheme(S.settings.theme);
   initLobby();
   bindControls();
   bindSettings();
   bindKeys();
   bindSocket();
+
+  // ведущий кинозала раз в 4 секунды синхронизирует остальных
+  setInterval(() => {
+    if (S.phase === 'room' && M.active && M.playing && M.byId === S.selfId) {
+      socket.emit('media', { action: 'sync', time: mediaPosition(), playing: true });
+    }
+  }, 4000);
 
   document.addEventListener('pointerdown', unlockAudio);
   window.addEventListener('beforeunload', () => {
