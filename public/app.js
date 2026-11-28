@@ -12,14 +12,14 @@ const CLIENT_ID =
 sessionStorage.setItem('void.cid', CLIENT_ID);
 
 const AVATAR_GRADIENTS = [
-  ['#6d7cff', '#a855f7'],
-  ['#f472b6', '#fb7185'],
-  ['#34d399', '#22d3ee'],
-  ['#fbbf24', '#f97316'],
-  ['#60a5fa', '#818cf8'],
-  ['#c084fc', '#f472b6'],
-  ['#2dd4bf', '#4ade80'],
-  ['#fb923c', '#f43f5e'],
+  ['#e8b4a0', '#c97b63'],
+  ['#a8c3b0', '#6f9a82'],
+  ['#d9c39a', '#b99a63'],
+  ['#a9b8d4', '#7d8fb3'],
+  ['#d6b0c4', '#b07f9b'],
+  ['#c9c2b6', '#9c9488'],
+  ['#b7c9c2', '#82998f'],
+  ['#d8b8a0', '#a98363'],
 ];
 
 function initials(name) {
@@ -105,6 +105,7 @@ const S = {
 
   muted: false,
   deafened: false,
+  mutedBeforeDeafen: false,
   speaking: false,
   pttHeld: false,
   settings: loadSettings(),
@@ -222,7 +223,7 @@ async function startJoin() {
     startMeter();
   } finally {
     btn.disabled = false;
-    if (label) label.textContent = oldLabel || 'Войти в голосовой';
+    if (label) label.textContent = oldLabel || 'Войти в комнату';
   }
 }
 
@@ -277,6 +278,7 @@ function enterRoomUI() {
   setConn(true);
 
   addSystemMessage(`Ты вошёл в комнату #${S.room}`);
+  setChatOpen(window.matchMedia('(min-width: 981px)').matches, { focus: false });
 }
 
 function leaveRoom(reload = true) {
@@ -438,8 +440,15 @@ async function toggleMic() {
 }
 
 function toggleDeafen() {
-  S.deafened = !S.deafened;
-  if (S.deafened) S.muted = true;
+  if (!S.deafened) {
+    S.mutedBeforeDeafen = S.muted;
+    S.deafened = true;
+    S.muted = true;
+  } else {
+    S.deafened = false;
+    S.muted = !!S.mutedBeforeDeafen;
+    S.mutedBeforeDeafen = false;
+  }
   applyDeafen();
   applyMicState();
 }
@@ -749,14 +758,17 @@ function createTile(peer) {
 
   const footer = document.createElement('div');
   footer.className = 'tile-footer';
-  const mic = document.createElement('div');
+  const nameEl = document.createElement('span');
+  nameEl.className = 'tile-name';
+  const mic = document.createElement('span');
   mic.className = 'tile-mic';
   mic.innerHTML =
     '<svg class="ico-on"><use href="#i-mic"/></svg><svg class="ico-off"><use href="#i-mic-off"/></svg>';
-  const nameEl = document.createElement('span');
-  nameEl.className = 'tile-name';
-  nameEl.textContent = peer.name;
-  footer.append(mic, nameEl);
+  const nameText = document.createElement('span');
+  nameText.className = 'tile-name-text';
+  nameText.textContent = peer.name;
+  nameEl.append(mic, nameText);
+  footer.append(nameEl);
 
   el.append(video, avatar, tag, footer);
   $('#grid').appendChild(el);
@@ -784,6 +796,7 @@ function updateTile(peer) {
   el.classList.toggle('video-on', hasVideo);
   el.classList.toggle('screen', !!st.screen);
   el.classList.toggle('mirror', !!st.video && !st.screen);
+  updateNowSpeaking();
 }
 
 function createLocalTile() {
@@ -810,13 +823,16 @@ function createLocalTile() {
 
   const footer = document.createElement('div');
   footer.className = 'tile-footer';
-  const mic = document.createElement('div');
+  const nameEl = document.createElement('span');
+  nameEl.className = 'tile-name';
+  const mic = document.createElement('span');
   mic.className = 'tile-mic';
   mic.innerHTML =
     '<svg class="ico-on"><use href="#i-mic"/></svg><svg class="ico-off"><use href="#i-mic-off"/></svg>';
-  const nameEl = document.createElement('span');
-  nameEl.className = 'tile-name';
-  footer.append(mic, nameEl);
+  const nameText = document.createElement('span');
+  nameText.className = 'tile-name-text';
+  nameEl.append(mic, nameText);
+  footer.append(nameEl);
 
   el.append(video, avatar, tag, footer);
   $('#grid').prepend(el);
@@ -835,9 +851,10 @@ function updateLocalTile() {
   el.classList.toggle('video-on', S.videoSource !== 'none');
   el.classList.toggle('screen', S.videoSource === 'screen');
   el.classList.toggle('mirror', S.videoSource === 'cam');
-  const nameEl = el.querySelector('.tile-name');
+  const nameEl = el.querySelector('.tile-name-text');
   if (nameEl) nameEl.textContent = `${S.name} (ты)`;
   updateLocalMember();
+  updateNowSpeaking();
 }
 
 function memberElement(id, name, isSelf) {
@@ -940,6 +957,36 @@ function updateCounts() {
   const sp = $('#stage-people');
   if (mc) mc.textContent = String(total);
   if (sp) sp.textContent = String(total);
+  updateNowSpeaking();
+}
+
+function updateNowSpeaking() {
+  const label = $('#now-speaking');
+  const eq = $('#speak-eq');
+  if (!label || !eq) return;
+
+  const speakers = [];
+  if (S.speaking && !effectiveMuted()) speakers.push(S.name);
+  for (const peer of S.peers.values()) {
+    if (peer.state && peer.state.speaking && !peer.state.muted) speakers.push(peer.name);
+  }
+
+  const mid = label.parentElement;
+  if (!speakers.length) {
+    label.textContent = 'Тишина в эфире';
+    if (mid) mid.classList.remove('active');
+    eq.classList.remove('on');
+    return;
+  }
+
+  label.textContent =
+    speakers.length === 1
+      ? `Говорит ${speakers[0]}`
+      : `Говорят: ${speakers.slice(0, 2).join(', ')}${
+          speakers.length > 2 ? ` и ещё ${speakers.length - 2}` : ''
+        }`;
+  if (mid) mid.classList.add('active');
+  eq.classList.add('on');
 }
 
 /* ═══════════════════════════════ управление ═══════════════════════════════ */
@@ -979,8 +1026,14 @@ function bindControls() {
   $('#copy-invite').addEventListener('click', copyInvite);
   $('#copy-invite-2').addEventListener('click', copyInvite);
 
-  $('#chat-toggle').addEventListener('click', () => setChatOpen(!S.chatOpen));
+  $('#chat-toggle').addEventListener('click', () => {
+    if (S.chatOpen) setChatOpen(false);
+    else setChatOpen(true, { tab: 'chat' });
+  });
   $('#chat-close').addEventListener('click', () => setChatOpen(false));
+  $('#tab-chat').addEventListener('click', () => setTab('chat'));
+  $('#tab-people').addEventListener('click', () => setTab('people'));
+  $('#people-btn').addEventListener('click', () => setChatOpen(true, { tab: 'people', focus: false }));
   $('#chat-form').addEventListener('submit', sendChat);
 }
 
@@ -1007,15 +1060,30 @@ async function copyInvite() {
 }
 
 /* ═══════════════════════════════ чат ═══════════════════════════════ */
-function setChatOpen(open) {
+function setChatOpen(open, opts = {}) {
   S.chatOpen = open;
   $('#chat-panel').classList.toggle('open', open);
-  $('#room-screen').classList.toggle('chat-open', open);
+  $('#room-screen').classList.toggle('chat-closed', !open);
+  $('#chat-toggle').classList.toggle('active', open);
   if (open) {
+    if (opts.tab) setTab(opts.tab);
     S.unread = 0;
     updateChatBadge();
     scrollChat(true);
-    setTimeout(() => $('#chat-input').focus(), 120);
+    if (opts.focus !== false) setTimeout(() => $('#chat-input').focus(), 140);
+  }
+}
+
+function setTab(tab) {
+  const chat = tab !== 'people';
+  $('#tab-chat').classList.toggle('active', chat);
+  $('#tab-people').classList.toggle('active', !chat);
+  $('#chat-pane').classList.toggle('hidden', !chat);
+  $('#people-pane').classList.toggle('hidden', chat);
+  if (chat) {
+    S.unread = 0;
+    updateChatBadge();
+    scrollChat(true);
   }
 }
 
