@@ -50,6 +50,17 @@ WebSocket'ы на free-плане работают.
 | `PORT`      | `3000`       | выдаётся Render автоматически |
 | `MAX_PEERS` | `12`         | максимум человек в комнате   |
 
+## 🌍 Если onrender.com не открывается
+
+В некоторых сетях Render блокируется по TLS/SNI. В `proxy/` лежит готовый
+реверс-прокси на Cloudflare Workers — он отдаёт тот же сервис по другому адресу:
+
+**https://void-voice-proxy.kolyatekan.workers.dev**
+
+Кидай друзьям именно её (или `.../?room=код`). Прокси тянет и HTTP, и WebSocket,
+а cron раз в 10 минут не даёт бесплатному инстансу Render засыпать. Передеплой и
+смена оригинала — в [`proxy/README.md`](proxy/README.md).
+
 ## Как это устроено
 
 ```
@@ -59,6 +70,7 @@ public/          — клиент (ванильный JS, без сборки)
   app.js         — WebRTC, медиа, UI, чат, PTT
 server.js        — Express + Socket.IO: раздача статики и сигналинг
 render.yaml      — Blueprint для Render
+proxy/           — Cloudflare Worker: реверс-прокси (HTTP + WebSocket)
 ```
 
 Сигналинг: клиент подключается к Socket.IO, сервер сводит участников комнаты и
