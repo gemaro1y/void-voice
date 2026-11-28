@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>VOID — голосовая комната</title>
+  <meta name="description" content="Голосовая комната для друзей: звук, камера, демонстрация экрана и чат прямо в браузере." />
+  <meta name="theme-color" content="#07080d" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎧</text></svg>" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- ───────────────────────── иконки ───────────────────────── -->
+  <svg class="svg-defs" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v1a7 7 0 0 1-14 0v-1"/><path d="M12 18v4"/><path d="M8 22h8"/></symbol>
+      <symbol id="i-mic-off" viewBox="0 0 24 24"><path d="m2 2 20 20"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M12 19v3"/></symbol>
+      <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+      <symbol id="i-headphones-off" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 14.2-7.4"/><path d="M21 14v5"/><path d="M21 14a2 2 0 0 0-2-2h-2"/><path d="m2 2 20 20"/></symbol>
+      <symbol id="i-video" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect width="14" height="12" x="2" y="6" rx="2"/></symbol>
+      <symbol id="i-video-off" viewBox="0 0 24 24"><path d="M10.66 6H14a2 2 0 0 1 2 2v2.34l1 1L22 8v8"/><path d="M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2l10 10Z"/><path d="m2 2 20 20"/></symbol>
+      <symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></symbol>
+      <symbol id="i-monitor-off" viewBox="0 0 24 24"><path d="M12 17v4"/><path d="M8 21h8"/><path d="m2 2 20 20"/><path d="M4 3h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-phone-off" viewBox="0 0 24 24"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67"/><path d="M5.28 9.92a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><path d="m22 2-20 20"/></symbol>
+      <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+      <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></symbol>
+      <symbol id="i-volume-x" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/></symbol>
+      <symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></symbol>
+      <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+      <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3v3"/><path d="M12 18v3"/><path d="M3 12h3"/><path d="M18 12h3"/><path d="M5.6 5.6 7.8 7.8"/><path d="m16.2 16.2 2.2 2.2"/><path d="M18.4 5.6 16.2 7.8"/><path d="m7.8 16.2-2.2 2.2"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+    </defs>
+  </svg>
+
+  <!-- ───────────────────────── вход ───────────────────────── -->
+  <section id="join-screen" class="screen join-screen">
+    <div class="blob blob-a"></div>
+    <div class="blob blob-b"></div>
+    <div class="join-card">
+      <div class="brand">
+        <div class="brand-mark"><svg><use href="#i-spark"/></svg></div>
+        <span>VOID</span>
+      </div>
+      <h1>Голосовая<br /><em>комната</em></h1>
+      <p class="lead">Заходи, включай микрофон и общайся с друзьями. Без регистрации, без установки — просто ссылка.</p>
+
+      <label class="field">
+        <span>Твоё имя</span>
+        <input id="join-name" type="text" maxlength="24" autocomplete="nickname" placeholder="Например, Коля" />
+      </label>
+
+      <label class="field">
+        <span>Комната</span>
+        <div class="field-row">
+          <input id="join-room" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="code" />
+          <button id="gen-room" class="ghost-btn" type="button" title="Случайный код">
+            <svg><use href="#i-spark"/></svg>
+          </button>
+        </div>
+      </label>
+
+      <button id="join-btn" class="primary-btn" type="button">
+        <svg><use href="#i-mic"/></svg>
+        <span>Войти в голосовой</span>
+      </button>
+
+      <div id="join-error" class="join-error" role="alert"></div>
+
+      <div class="join-foot">
+        <svg><use href="#i-link"/></svg>
+        <span id="invite-preview">ссылка появится после входа</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────────────────── комната ───────────────────────── -->
+  <section id="room-screen" class="room-screen hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark small"><svg><use href="#i-spark"/></svg></div>
+        <span>VOID</span>
+      </div>
+
+      <div class="room-card">
+        <div class="room-card-label">Голосовая комната</div>
+        <div class="room-card-name" id="room-title">—</div>
+        <button id="copy-invite" class="invite-btn" type="button">
+          <svg><use href="#i-copy"/></svg>
+          Пригласить друзей
+        </button>
+      </div>
+
+      <div class="section-title">
+        <span>В комнате</span>
+        <span class="count" id="member-count">1</span>
+      </div>
+      <div id="member-list" class="members"></div>
+
+      <div class="sidebar-foot">
+        <span class="dot" id="conn-dot"></span>
+        <span id="conn-text">Подключено</span>
+      </div>
+    </aside>
+
+    <main class="stage">
+      <header class="stage-head">
+        <div class="stage-title">
+          <span class="hash">#</span>
+          <h2 id="stage-room">—</h2>
+          <span class="pill" id="stage-people">1</span>
+        </div>
+        <div class="stage-actions">
+          <button id="copy-invite-2" class="ghost-btn" type="button" title="Скопировать ссылку">
+            <svg><use href="#i-link"/></svg>
+          </button>
+          <button id="chat-toggle" class="ghost-btn chat-btn" type="button" title="Чат">
+            <svg><use href="#i-message"/></svg>
+            <span id="chat-badge" class="badge hidden">0</span>
+          </button>
+        </div>
+      </header>
+
+      <div id="grid" class="grid" data-count="1"></div>
+
+      <div class="controls">
+        <button id="btn-mic" class="ctrl" type="button" data-tip="Микрофон">
+          <svg><use href="#i-mic"/></svg>
+        </button>
+        <button id="btn-deafen" class="ctrl" type="button" data-tip="Наушники (deafen)">
+          <svg><use href="#i-headphones"/></svg>
+        </button>
+        <button id="btn-cam" class="ctrl" type="button" data-tip="Камера">
+          <svg><use href="#i-video"/></svg>
+        </button>
+        <button id="btn-screen" class="ctrl" type="button" data-tip="Демонстрация экрана">
+          <svg><use href="#i-monitor"/></svg>
+        </button>
+        <span class="ctrl-sep"></span>
+        <button id="btn-settings" class="ctrl" type="button" data-tip="Настройки">
+          <svg><use href="#i-settings"/></svg>
+        </button>
+        <button id="btn-leave" class="ctrl leave" type="button" data-tip="Выйти">
+          <svg><use href="#i-phone-off"/></svg>
+        </button>
+      </div>
+    </main>
+
+    <aside id="chat-panel" class="chat-panel">
+      <header class="chat-head">
+        <div class="chat-title"><svg><use href="#i-message"/></svg> Чат комнаты</div>
+        <button id="chat-close" class="icon-btn" type="button" title="Закрыть"><svg><use href="#i-x"/></svg></button>
+      </header>
+      <div id="chat-messages" class="chat-messages"></div>
+      <form id="chat-form" class="chat-form" autocomplete="off">
+        <input id="chat-input" type="text" maxlength="1000" placeholder="Написать сообщение…" />
+        <button type="submit" class="send-btn" title="Отправить"><svg><use href="#i-send"/></svg></button>
+      </form>
+    </aside>
+  </section>
+
+  <!-- ───────────────────────── настройки ───────────────────────── -->
+  <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Настройки">
+    <div class="modal-card">
+      <header class="modal-head">
+        <h3>Настройки</h3>
+        <button id="settings-close" class="icon-btn" type="button"><svg><use href="#i-x"/></svg></button>
+      </header>
+
+      <div class="modal-body">
+        <div class="settings-group">
+          <div class="group-label">Устройства</div>
+          <label class="field small">
+            <span>Микрофон</span>
+            <select id="set-mic"></select>
+          </label>
+          <label class="field small">
+            <span>Камера</span>
+            <select id="set-cam"></select>
+          </label>
+          <label class="field small">
+            <span>Выход звука</span>
+            <select id="set-out"></select>
+          </label>
+        </div>
+
+        <div class="settings-group">
+          <div class="group-label">Микрофон</div>
+          <label class="switch-row">
+            <span>Шумоподавление</span>
+            <input id="set-ns" type="checkbox" class="switch" />
+          </label>
+          <label class="switch-row">
+            <span>Push-to-talk (говорить по клавише)</span>
+            <input id="set-ptt" type="checkbox" class="switch" />
+          </label>
+          <div class="ptt-row">
+            <span>Клавиша</span>
+            <button id="set-ptt-key" class="key-btn" type="button">V</button>
+          </div>
+          <div class="mic-test">
+            <span>Уровень микрофона</span>
+            <div class="meter"><div id="mic-level" class="meter-fill"></div></div>
+          </div>
+        </div>
+
+        <p class="modal-hint">
+          Совет: <b>V</b> (удерживать) — говорить в режиме PTT. Настройки сохраняются в браузере.
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
